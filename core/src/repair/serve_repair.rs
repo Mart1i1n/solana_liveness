@@ -435,15 +435,6 @@ impl ServeRepair {
                         slot, shred_index, from_addr, sender
                     );
 
-                    // Phase 1 sibling block: don't serve slot 98 / 99 shreds
-                    // via repair, regardless of who's asking. The partition
-                    // requires H1 to never see slot 99 and H2 to never see
-                    // slot 98; without this guard, repair_service backfills
-                    // the missing sibling via gossip-driven repair.
-                    if *slot == 98 || *slot == 99 {
-                        return None;
-                    }
-
                     // Special conditional response logic
                     let batch = Self::run_conditional_window_request(
                         recycler,
