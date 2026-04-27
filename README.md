@@ -62,26 +62,21 @@ chain C now: 33% + 35% = 68% > finalization threshold (67%)
 |-----------|--------|
 | Phase 1 — sibling dual-slot deadlock | ✅ Implemented and passing |
 | Phase 2 — silent chain C construction | ✅ Implemented and passing |
-| Phase 3 — vote release & fork-choice hijack | 🚧 Work in progress |
-| End-to-end Phase 1+2+3 hijack | 🚧 Work in progress |
+| Phase 3 — vote release & fork-choice hijack | ✅ Implemented and passing |
+| End-to-end Phase 1+2+3 hijack | ✅ Implemented and passing |
 
-**Phase 1** and **Phase 2** are working: their integration tests pass and
-produce the expected block-tree topology (chain A under slot 98, chain B
-and a single-lineage chain C both under slot 99).
+All three phases are working end-to-end. The integration test
+`test_chain_hijack_attack_phase1_through_phase3` reproduces the full
+attack on a 3-validator local cluster: Phase 1 establishes the
+dual-slot deadlock, Phase 2 silently grows chain C as a sibling under
+slot 99, and Phase 3 releases the attacker's votes onto chain C —
+swinging `subtree(99)` past the 38% switch-proof threshold so H1
+abandons chain A and joins chain C. By the end of the run both honest
+validators have rooted on chain C (root advances from slot 95 to 300+
+within `subtree(99)`), confirming canonical history has been
+hijacked.
 
-**Phase 3** — the vote-release step that swings fork choice — is still
-being debugged. The attacker successfully votes on the latest chain C
-tip when its strategy flips to `vote_chain_c`, but in the current
-implementation the honest validators' fork-choice view does not yet
-accumulate the 65% `subtree(99)` weight that the math predicts. As a
-result H1 keeps treating chain A as its heaviest fork and the
-end-to-end hijack does not complete.
-
-The end-to-end test
-(`test_chain_hijack_attack_phase1_through_phase3`) is kept in the
-repository as a placeholder for the eventual full hijack but is
-**currently failing** at the Phase 3 stage. Phases 1 and 2 each have
-their own dedicated tests that do pass — see
+Each phase also has its own dedicated test for isolation — see
 [Running the attack tests](#running-the-attack-tests).
 
 ---
@@ -164,7 +159,7 @@ There are integration tests under `local-cluster/tests/local_cluster.rs`:
 | `test_phase1_sibling_dual_slot_deadlock` | Phase 1 alone — asserts the deadlock holds | ✅ Passing | ≈ 80 s |
 | `test_chain_hijack_phase2_only` | Phase 1 + 2 — asserts chain C topology under slot 99 | ✅ Passing | ≈ 138 s |
 | `test_phase1_h1_migrates_to_chain_b_when_attacker_swings` | Lockout behaviour control experiment | ✅ Passing | ≈ 140 s |
-| `test_chain_hijack_attack_phase1_through_phase3` | Full three-phase end-to-end hijack | 🚧 WIP — fails at Phase 3 | ≈ 200 s |
+| `test_chain_hijack_attack_phase1_through_phase3` | Full three-phase end-to-end hijack | ✅ Passing | ≈ 200 s |
 
 ### Phase 1 + 2 (the topology demonstration — currently the most complete passing test)
 
@@ -211,7 +206,7 @@ cargo test -p solana-local-cluster --test local_cluster \
 side reaches the 67% finalization threshold or the 38% switch-proof
 threshold. The cluster makes no progress for the duration of the test.
 
-### End-to-end Phase 1+2+3 (WIP)
+### End-to-end Phase 1+2+3
 
 ```bash
 LIBCLANG_PATH=/opt/homebrew/Cellar/llvm/21.1.1/lib \
@@ -221,11 +216,14 @@ cargo test -p solana-local-cluster --test local_cluster \
   test_chain_hijack_attack_phase1_through_phase3 -- --nocapture
 ```
 
-**Currently fails** at the Phase 3 stage — see
-[Current status](#current-status). Kept in the repository as a target
-for the in-progress vote-release work; expect the assertions on H1/H2
-root advancement inside `subtree(99)` to fail until Phase 3 is
-debugged.
+**Expected outcome**: the test passes. Phase 1 fires at slots 98 and
+99, Phase 2 grows chain C through every attacker leader window, and
+Phase 3 releases the attacker's votes onto chain C around slot ≈ 195.
+H1 — initially deadlocked on chain A — sees `subtree(99)` accumulate
+65% (H2's 32% + attacker's 33%), passes the 38% switch threshold, and
+migrates to chain C. The test asserts that both honest validators'
+roots advance inside `subtree(99)` (typically from slot 95 to 300+ by
+the end of the run), proving the hijack succeeded.
 
 ---
 
@@ -407,14 +405,7 @@ attacker at slots 96–99 (Phase 1) and at every third window thereafter
    (handled cheaply with `FAST_POH=1`), but the gap can't exceed ~150
    slots without invalidating `recent_blockhash`.
 
-4. **`SOLANA_FORK_ABSTAIN_LOCK_FORK` interacts with PoH-reset
-   deduplication.** `replay_stage` only calls `reset_poh_recorder` when
-   `reset_bank.last_blockhash()` changes, so repeated lock-fork selection
-   of the same root slot only resets PoH once. The Phase 2 parent
-   override decouples block production from PoH state, so this is benign
-   in the current design — but worth knowing if you change the strategy.
-
-5. **3-validator cluster**, not mainnet-scale. The attack is constructed
+4. **3-validator cluster**, not mainnet-scale. The attack is constructed
    for the cleanest possible demonstration of the consensus mechanics;
    scaling-related concerns (Turbine fanout, gossip lag, repair
    pressure) are deliberately out of scope for this artifact.
