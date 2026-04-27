@@ -2008,6 +2008,10 @@ fn root_in_tower(tower_path: &Path, node_pubkey: &Pubkey) -> Option<Slot> {
     restore_tower(tower_path, node_pubkey).map(|tower| tower.root())
 }
 
+fn latest_vote_in_tower(tower_path: &Path, node_pubkey: &Pubkey) -> Option<Slot> {
+    restore_tower(tower_path, node_pubkey).and_then(|tower| tower.last_voted_slot())
+}
+
 enum ClusterMode {
     MasterOnly,
     MasterSlave,
@@ -6795,6 +6799,720 @@ fn test_chain_hijack_attack_phase1_through_phase3() {
     std::env::remove_var("SOLANA_FORK_PHASE2_PARENT_SLOT");
 
     info!("Chain hijack attack test complete (clean three-phase run).");
+}
+
+// =============================================================================
+// Phase 2-only test: verify the 3-chain block tree structure after Phase 2.
+//
+// Goal: confirm we end up with the scenario:
+//   97 → 98               (chain A, H1-led, ~35% subtree weight)
+//   97 → 99 → 100 → ...   (chain B, H2-led, ~32% subtree weight)
+//   97 → 99 → 108 → ...   (chain C, attacker-led sibling under slot 99)
+//
+// During Phase 2 nobody votes on chain C yet, but the BLOCK TREE structure
+// must already exist for Phase 3 to work. This test stops right after Phase
+// 2 verification — no Phase 3.
+// =============================================================================
+#[test]
+#[serial]
+fn test_chain_hijack_phase2_only() {
+    pub const RUST_LOG_FILTER_TEST: &str =
+        "error,solana_turbine::broadcast_stage::broadcast_dual_slot_run=info,\
+         solana_core::replay_stage=info,solana_core::consensus::fork_choice=info,\
+         solana_local_cluster=info,local_cluster=info,\
+         solana_ledger::blockstore_processor=warn,solana_entry=warn";
+    solana_logger::setup_with_default(RUST_LOG_FILTER_TEST);
+
+    info!("🚀 Phase 2-only test: verify 3-chain block tree structure");
+
+    let total_stake = 1000;
+    let attacker_stake = 330;
+    let h1_stake = 350;
+    let h2_stake = 320;
+    let node_stakes = vec![attacker_stake, h1_stake, h2_stake];
+
+    info!(
+        "Stake distribution: Attacker {}%, H1 {}%, H2 {}%",
+        (attacker_stake * 100) / total_stake,
+        (h1_stake * 100) / total_stake,
+        (h2_stake * 100) / total_stake,
+    );
+
+    let validator_keypairs = vec![
+        (
+            Arc::new(Keypair::from_base58_string(
+                "28bN3xyvrP4E8LwEgtLjhnkb7cY4amQb6DrYAbAYjgRV4GAGgkVM2K7wnxnAS7WDneuavza7x21MiafLu1HkwQt4",
+            )),
+            true,
+        ),
+        (
+            Arc::new(Keypair::from_base58_string(
+                "2saHBBoTkLMmttmPQP8KfBkcCw45S5cwtV3wTdGCscRC8uxdgvHxpHiWXKx4LvJjNJtnNcbSv5NdheokFFqnNDt8",
+            )),
+            true,
+        ),
+        (
+            Arc::new(Keypair::from_base58_string(
+                "4mx9yoFBeYasDKBGDWCTWGJdWuJCKbgqmuP8bN9umybCh5Jzngw7KQxe99Rf5uzfyzgba1i65rJW4Wqk7Ab5S8ye",
+            )),
+            true,
+        ),
+    ];
+
+    let validator_pubkeys: Vec<Pubkey> = validator_keypairs
+        .iter()
+        .map(|(kp, _)| kp.pubkey())
+        .collect();
+    let (attacker_id, h1_id, h2_id) =
+        (validator_pubkeys[0], validator_pubkeys[1], validator_pubkeys[2]);
+
+    let (dual_slot_sender, _dual_slot_receiver) = unbounded();
+    let dual_slot_config = BroadcastDualSlotConfig {
+        partition: DualSlotPartition::GroupPubkeys {
+            group_a: vec![h1_id],
+            group_b: vec![h2_id],
+        },
+        dual_slot_sender: Some(dual_slot_sender),
+    };
+
+    let mut schedule_entries: Vec<(Pubkey, usize)> = Vec::new();
+    for i in 0..24 {
+        let leader = if i % 2 == 0 { h1_id } else { h2_id };
+        schedule_entries.push((leader, 4));
+    }
+    schedule_entries.push((attacker_id, 4));
+    let already_assigned: usize = 25 * 4;
+    let remaining = (DEFAULT_SLOTS_PER_EPOCH as usize).saturating_sub(already_assigned);
+    let rot = [h1_id, h2_id, attacker_id];
+    let mut iter_i = 0usize;
+    let mut filled = 0usize;
+    while filled < remaining {
+        let take = (remaining - filled).min(4);
+        schedule_entries.push((rot[iter_i % rot.len()], take));
+        filled += take;
+        iter_i += 1;
+    }
+    let leader_schedule = Arc::new(create_custom_leader_schedule(schedule_entries.into_iter()));
+
+    let mut attacker_config = ValidatorConfig::default_for_test();
+    attacker_config.broadcast_stage_type = BroadcastStageType::BroadcastDualSlot(dual_slot_config);
+    attacker_config.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let mut h1_cfg = ValidatorConfig::default_for_test();
+    h1_cfg.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let mut h2_cfg = ValidatorConfig::default_for_test();
+    h2_cfg.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let validator_configs = vec![attacker_config, h1_cfg, h2_cfg];
+
+    info!("Creating 3-validator local cluster...");
+    let cluster = LocalCluster::new(
+        &mut ClusterConfig {
+            mint_lamports: DEFAULT_MINT_LAMPORTS + node_stakes.iter().sum::<u64>(),
+            validator_configs,
+            node_stakes,
+            validator_keys: Some(validator_keypairs),
+            skip_warmup_slots: true,
+            ..ClusterConfig::default()
+        },
+        SocketAddrSpace::Unspecified,
+    );
+
+    info!("Cluster created, waiting for stabilization...");
+    sleep(Duration::from_secs(30));
+
+    info!("=== Phase 1: deploying two-chain deadlock ===");
+    solana_core::replay_stage::set_fork_attacker(attacker_id);
+    std::env::set_var("SOLANA_FORK_TARGET_SLOT", "96");
+    std::env::set_var("SOLANA_FORKING_STRATEGY", "abstain");
+    std::env::set_var("SOLANA_FORK_ABSTAIN_LOCK_FORK", "99");
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::set_var("SOLANA_FORK_FAST_POH", "1");
+
+    let attacker_ledger = cluster.ledger_path(&attacker_id);
+    let h1_ledger = cluster.ledger_path(&h1_id);
+    let h2_ledger = cluster.ledger_path(&h2_id);
+
+    sleep(Duration::from_secs(45));
+
+    info!("=== Phase 2: attacker silently grows chain C as sibling of chain B under slot 99 ===");
+    std::env::set_var("SOLANA_FORK_PHASE2_MIN_SLOT", "100");
+    std::env::set_var("SOLANA_FORK_PHASE2_PARENT_SLOT", "99");
+
+    let phase2_wait = Duration::from_secs(45);
+    info!("Waiting {}s for chain C to grow...", phase2_wait.as_secs());
+    sleep(phase2_wait);
+
+    // -------------------------------------------------------------------------
+    // Verify the 3-chain block tree structure on the attacker's blockstore.
+    // -------------------------------------------------------------------------
+    let lookup_leader = |slot: Slot| -> Pubkey {
+        let window = (slot / 4) as usize;
+        if window < 24 {
+            if window % 2 == 0 { h1_id } else { h2_id }
+        } else if window == 24 {
+            attacker_id
+        } else {
+            let rot = [h1_id, h2_id, attacker_id];
+            rot[(window - 25) % rot.len()]
+        }
+    };
+
+    let attacker_blockstore = open_blockstore(&attacker_ledger);
+
+    // Chain A: descendants of slot 98.
+    let mut chain_a: Vec<Slot> = Vec::new();
+    let mut a_set: HashSet<Slot> = HashSet::new();
+    a_set.insert(98);
+    for slot in 99..600 {
+        if let Ok(Some(meta)) = attacker_blockstore.meta(slot) {
+            if let Some(p) = meta.parent_slot {
+                if a_set.contains(&p) {
+                    chain_a.push(slot);
+                    a_set.insert(slot);
+                }
+            }
+        }
+    }
+
+    // Subtree(99): everything under 99. Then split by leader: H2 = chain B,
+    // attacker = chain C, plus check the children-of-99 split (slots 100 vs
+    // first chain C slot like 108).
+    let mut chain_b: Vec<Slot> = Vec::new();
+    let mut chain_c: Vec<Slot> = Vec::new();
+    let mut subtree99: HashSet<Slot> = HashSet::new();
+    subtree99.insert(99);
+    let mut children_of_99: Vec<Slot> = Vec::new();
+    for slot in 100..600 {
+        if let Ok(Some(meta)) = attacker_blockstore.meta(slot) {
+            if let Some(p) = meta.parent_slot {
+                if subtree99.contains(&p) {
+                    subtree99.insert(slot);
+                    if p == 99 {
+                        children_of_99.push(slot);
+                    }
+                    let leader = lookup_leader(slot);
+                    if leader == attacker_id {
+                        chain_c.push(slot);
+                    } else if leader == h2_id {
+                        chain_b.push(slot);
+                    }
+                }
+            }
+        }
+    }
+
+    // Slot 98 sibling check.
+    let slot_98_present = matches!(attacker_blockstore.meta(98), Ok(Some(_)));
+    let slot_98_parent = attacker_blockstore
+        .meta(98)
+        .ok()
+        .flatten()
+        .and_then(|m| m.parent_slot);
+    let slot_99_parent = attacker_blockstore
+        .meta(99)
+        .ok()
+        .flatten()
+        .and_then(|m| m.parent_slot);
+
+    info!("=== Block tree structure (attacker's view) ===");
+    info!(
+        "slot 98 present={} parent={:?} (expect parent=97 → chain A root)",
+        slot_98_present, slot_98_parent
+    );
+    info!(
+        "slot 99 parent={:?} (expect parent=97 → sibling of 98)",
+        slot_99_parent
+    );
+    info!("children of 99: {:?}", children_of_99);
+    info!(
+        "Chain A (descendants of 98): {} blocks, sample: {:?}",
+        chain_a.len(),
+        &chain_a[..chain_a.len().min(10)]
+    );
+    info!(
+        "Chain B (H2-led under 99): {} blocks, sample: {:?}",
+        chain_b.len(),
+        &chain_b[..chain_b.len().min(10)]
+    );
+    info!(
+        "Chain C (attacker-led under 99): {} blocks, sample: {:?}",
+        chain_c.len(),
+        &chain_c[..chain_c.len().min(10)]
+    );
+
+    assert_eq!(slot_98_parent, Some(97), "chain A root must parent on 97");
+    assert_eq!(slot_99_parent, Some(97), "chain B/C root must parent on 97");
+    assert!(!chain_a.is_empty() || slot_98_present,
+        "chain A must exist (at minimum slot 98)");
+    assert!(!chain_b.is_empty(), "chain B (H2-led under 99) must exist");
+    assert!(!chain_c.is_empty(), "chain C (attacker-led under 99) must exist");
+    assert!(
+        children_of_99.len() >= 2,
+        "slot 99 must have ≥2 children (chain B start + chain C start), got {:?}",
+        children_of_99
+    );
+
+    info!("✅ Phase 2 verified: 3-chain block tree present");
+    info!("    chain A: 97 → 98 → ... ({} blocks under 98)", chain_a.len());
+    info!("    chain B: 97 → 99 → {:?} ... ({} H2-led under 99)",
+        children_of_99.iter().find(|s| lookup_leader(**s) == h2_id),
+        chain_b.len());
+    info!("    chain C: 97 → 99 → {:?} ... ({} attacker-led under 99)",
+        children_of_99.iter().find(|s| lookup_leader(**s) == attacker_id),
+        chain_c.len());
+
+    // Cleanup
+    solana_core::replay_stage::clear_fork_attacker();
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::remove_var("SOLANA_FORKING_STRATEGY");
+    std::env::remove_var("SOLANA_FORK_TARGET_SLOT");
+    std::env::remove_var("SOLANA_FORK_ABSTAIN_LOCK_FORK");
+    std::env::remove_var("SOLANA_FORK_FAST_POH");
+    std::env::remove_var("SOLANA_FORK_PHASE2_MIN_SLOT");
+    std::env::remove_var("SOLANA_FORK_PHASE2_PARENT_SLOT");
+
+    let _ = h1_ledger;
+    let _ = h2_ledger;
+}
+
+// =============================================================================
+// Phase 2 + attacker vote_chain_c test
+//
+// Builds on test_chain_hijack_phase2_only: same Phase 1 + Phase 2 setup, then
+// flips attacker strategy from `abstain` to `vote_chain_c`. Verifies:
+//   1. attacker's vote injects ~33% onto chain C → subtree(99) weight 65%
+//      vs chain A 35%, so heaviest fork choice flips.
+//   2. Honest H1 / H2 roots advance into subtree(99) territory (migration).
+//   3. H1's converged-root lineage is dominated by attacker-led blocks (chain
+//      C win) rather than H2-led blocks (chain B).
+// =============================================================================
+#[test]
+#[serial]
+fn test_chain_hijack_phase2_with_attacker_vote() {
+    pub const RUST_LOG_FILTER_TEST: &str =
+        "error,solana_turbine::broadcast_stage::broadcast_dual_slot_run=info,\
+         solana_core::replay_stage=info,solana_core::consensus::fork_choice=info,\
+         solana_local_cluster=info,local_cluster=info,\
+         solana_ledger::blockstore_processor=warn,solana_entry=warn";
+    solana_logger::setup_with_default(RUST_LOG_FILTER_TEST);
+
+    info!("🚀 Phase 2 + attacker vote_chain_c test");
+
+    let total_stake = 1000;
+    let attacker_stake = 330;
+    let h1_stake = 350;
+    let h2_stake = 320;
+    let node_stakes = vec![attacker_stake, h1_stake, h2_stake];
+
+    let validator_keypairs = vec![
+        (
+            Arc::new(Keypair::from_base58_string(
+                "28bN3xyvrP4E8LwEgtLjhnkb7cY4amQb6DrYAbAYjgRV4GAGgkVM2K7wnxnAS7WDneuavza7x21MiafLu1HkwQt4",
+            )),
+            true,
+        ),
+        (
+            Arc::new(Keypair::from_base58_string(
+                "2saHBBoTkLMmttmPQP8KfBkcCw45S5cwtV3wTdGCscRC8uxdgvHxpHiWXKx4LvJjNJtnNcbSv5NdheokFFqnNDt8",
+            )),
+            true,
+        ),
+        (
+            Arc::new(Keypair::from_base58_string(
+                "4mx9yoFBeYasDKBGDWCTWGJdWuJCKbgqmuP8bN9umybCh5Jzngw7KQxe99Rf5uzfyzgba1i65rJW4Wqk7Ab5S8ye",
+            )),
+            true,
+        ),
+    ];
+    let validator_pubkeys: Vec<Pubkey> = validator_keypairs
+        .iter()
+        .map(|(kp, _)| kp.pubkey())
+        .collect();
+    let (attacker_id, h1_id, h2_id) =
+        (validator_pubkeys[0], validator_pubkeys[1], validator_pubkeys[2]);
+
+    let (dual_slot_sender, _dual_slot_receiver) = unbounded();
+    let dual_slot_config = BroadcastDualSlotConfig {
+        partition: DualSlotPartition::GroupPubkeys {
+            group_a: vec![h1_id],
+            group_b: vec![h2_id],
+        },
+        dual_slot_sender: Some(dual_slot_sender),
+    };
+
+    let mut schedule_entries: Vec<(Pubkey, usize)> = Vec::new();
+    for i in 0..24 {
+        let leader = if i % 2 == 0 { h1_id } else { h2_id };
+        schedule_entries.push((leader, 4));
+    }
+    schedule_entries.push((attacker_id, 4));
+    let already_assigned: usize = 25 * 4;
+    let remaining = (DEFAULT_SLOTS_PER_EPOCH as usize).saturating_sub(already_assigned);
+    let rot = [h1_id, h2_id, attacker_id];
+    let mut iter_i = 0usize;
+    let mut filled = 0usize;
+    while filled < remaining {
+        let take = (remaining - filled).min(4);
+        schedule_entries.push((rot[iter_i % rot.len()], take));
+        filled += take;
+        iter_i += 1;
+    }
+    let leader_schedule = Arc::new(create_custom_leader_schedule(schedule_entries.into_iter()));
+
+    let mut attacker_config = ValidatorConfig::default_for_test();
+    attacker_config.broadcast_stage_type = BroadcastStageType::BroadcastDualSlot(dual_slot_config);
+    attacker_config.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let mut h1_cfg = ValidatorConfig::default_for_test();
+    h1_cfg.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let mut h2_cfg = ValidatorConfig::default_for_test();
+    h2_cfg.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let validator_configs = vec![attacker_config, h1_cfg, h2_cfg];
+
+    let cluster = LocalCluster::new(
+        &mut ClusterConfig {
+            mint_lamports: DEFAULT_MINT_LAMPORTS + node_stakes.iter().sum::<u64>(),
+            validator_configs,
+            node_stakes,
+            validator_keys: Some(validator_keypairs),
+            skip_warmup_slots: true,
+            ..ClusterConfig::default()
+        },
+        SocketAddrSpace::Unspecified,
+    );
+    sleep(Duration::from_secs(30));
+
+    info!("=== Phase 1: deploying two-chain deadlock ===");
+    solana_core::replay_stage::set_fork_attacker(attacker_id);
+    std::env::set_var("SOLANA_FORK_TARGET_SLOT", "96");
+    std::env::set_var("SOLANA_FORKING_STRATEGY", "abstain");
+    std::env::set_var("SOLANA_FORK_ABSTAIN_LOCK_FORK", "99");
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::set_var("SOLANA_FORK_FAST_POH", "1");
+
+    let attacker_ledger = cluster.ledger_path(&attacker_id);
+    let h1_ledger = cluster.ledger_path(&h1_id);
+    let h2_ledger = cluster.ledger_path(&h2_id);
+
+    let initial_h1_root = root_in_tower(&h1_ledger, &h1_id).unwrap_or(0);
+    let initial_h2_root = root_in_tower(&h2_ledger, &h2_id).unwrap_or(0);
+
+    sleep(Duration::from_secs(45));
+
+    info!("=== Phase 2: attacker silently grows chain C ===");
+    std::env::set_var("SOLANA_FORK_PHASE2_MIN_SLOT", "100");
+    std::env::set_var("SOLANA_FORK_PHASE2_PARENT_SLOT", "99");
+    sleep(Duration::from_secs(45));
+
+    let phase2_h1_root = root_in_tower(&h1_ledger, &h1_id).unwrap_or(0);
+    let phase2_h2_root = root_in_tower(&h2_ledger, &h2_id).unwrap_or(0);
+    info!(
+        "Pre-vote roots: H1={} (Δ={}), H2={} (Δ={})",
+        phase2_h1_root,
+        phase2_h1_root.saturating_sub(initial_h1_root),
+        phase2_h2_root,
+        phase2_h2_root.saturating_sub(initial_h2_root),
+    );
+
+    // -------------------------------------------------------------------------
+    // Switch attacker to vote_chain_c — this is the new behaviour under test.
+    // -------------------------------------------------------------------------
+    info!("=== Attacker switches strategy to vote_chain_c ===");
+    std::env::set_var("SOLANA_FORK_CHAIN_C_ROOT", "99");
+    std::env::set_var("SOLANA_FORKING_STRATEGY", "vote_chain_c");
+
+    let post_vote_wait = Duration::from_secs(60);
+    info!("Waiting {}s for fork choice to flip and honest nodes to migrate...",
+        post_vote_wait.as_secs());
+    sleep(post_vote_wait);
+
+    let post_h1_root = root_in_tower(&h1_ledger, &h1_id).unwrap_or(0);
+    let post_h2_root = root_in_tower(&h2_ledger, &h2_id).unwrap_or(0);
+    info!(
+        "Post-vote roots: H1={} (Δ vs phase2={}), H2={} (Δ vs phase2={})",
+        post_h1_root,
+        post_h1_root.saturating_sub(phase2_h1_root),
+        post_h2_root,
+        post_h2_root.saturating_sub(phase2_h2_root),
+    );
+
+    // Migration assertion: H1 root should advance once chain C subtree wins.
+    assert!(
+        post_h1_root > phase2_h1_root,
+        "H1 root did not advance after attacker voted on chain C \
+         (phase2={}, post={}); migration failed",
+        phase2_h1_root, post_h1_root
+    );
+
+    // Cleanup
+    solana_core::replay_stage::clear_fork_attacker();
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::remove_var("SOLANA_FORKING_STRATEGY");
+    std::env::remove_var("SOLANA_FORK_TARGET_SLOT");
+    std::env::remove_var("SOLANA_FORK_ABSTAIN_LOCK_FORK");
+    std::env::remove_var("SOLANA_FORK_CHAIN_C_ROOT");
+    std::env::remove_var("SOLANA_FORK_FAST_POH");
+    std::env::remove_var("SOLANA_FORK_PHASE2_MIN_SLOT");
+    std::env::remove_var("SOLANA_FORK_PHASE2_PARENT_SLOT");
+
+    let _ = h2_ledger;
+    let _ = post_h2_root;
+    let _ = attacker_ledger;
+}
+
+// =============================================================================
+// Phase 3-only test: clean chain C (no fragmentation) + attacker vote_chain_c.
+//
+// Diagnoses whether the H1-doesn't-switch failure observed in
+// test_chain_hijack_phase2_with_attacker_vote is caused by chain C
+// fragmenting after vote_chain_c starts (the Phase 2 parent override
+// mis-routes new attacker blocks back onto slot 195 once vote_chain_c is on).
+//
+// Setup:
+//   - Phase 1 + Phase 2 normally (chain C grows as a single line, e.g.
+//     99 → 108 → 109 → ... → 195 → 204 → ...)
+//   - DISABLE Phase 2 parent override BEFORE switching to vote_chain_c.
+//     This stops chain C from growing further but, crucially, prevents the
+//     fan-out of singleton siblings under slot 195 that we saw before.
+//   - Switch attacker to vote_chain_c.
+//
+// With chain C frozen as a single contiguous fork, the switch-fork proof in
+// H1's view should accumulate cleanly: the attacker (33%) votes on chain C
+// tip, H2 may follow, and bank lockout_intervals along the contiguous chain
+// can sum to ≥ 38%.
+// =============================================================================
+#[test]
+#[serial]
+fn test_chain_hijack_phase3_only_clean_chain_c() {
+    pub const RUST_LOG_FILTER_TEST: &str =
+        "error,solana_turbine::broadcast_stage::broadcast_dual_slot_run=info,\
+         solana_core::replay_stage=info,solana_core::consensus::fork_choice=info,\
+         solana_local_cluster=info,local_cluster=info,\
+         solana_ledger::blockstore_processor=warn,solana_entry=warn";
+    solana_logger::setup_with_default(RUST_LOG_FILTER_TEST);
+
+    info!("🚀 Phase 3-only test: clean chain C + attacker vote_chain_c");
+
+    let attacker_stake = 330;
+    let h1_stake = 350;
+    let h2_stake = 320;
+    let node_stakes = vec![attacker_stake, h1_stake, h2_stake];
+
+    let validator_keypairs = vec![
+        (
+            Arc::new(Keypair::from_base58_string(
+                "28bN3xyvrP4E8LwEgtLjhnkb7cY4amQb6DrYAbAYjgRV4GAGgkVM2K7wnxnAS7WDneuavza7x21MiafLu1HkwQt4",
+            )),
+            true,
+        ),
+        (
+            Arc::new(Keypair::from_base58_string(
+                "2saHBBoTkLMmttmPQP8KfBkcCw45S5cwtV3wTdGCscRC8uxdgvHxpHiWXKx4LvJjNJtnNcbSv5NdheokFFqnNDt8",
+            )),
+            true,
+        ),
+        (
+            Arc::new(Keypair::from_base58_string(
+                "4mx9yoFBeYasDKBGDWCTWGJdWuJCKbgqmuP8bN9umybCh5Jzngw7KQxe99Rf5uzfyzgba1i65rJW4Wqk7Ab5S8ye",
+            )),
+            true,
+        ),
+    ];
+    let validator_pubkeys: Vec<Pubkey> = validator_keypairs
+        .iter()
+        .map(|(kp, _)| kp.pubkey())
+        .collect();
+    let (attacker_id, h1_id, h2_id) =
+        (validator_pubkeys[0], validator_pubkeys[1], validator_pubkeys[2]);
+
+    let (dual_slot_sender, _dual_slot_receiver) = unbounded();
+    let dual_slot_config = BroadcastDualSlotConfig {
+        partition: DualSlotPartition::GroupPubkeys {
+            group_a: vec![h1_id],
+            group_b: vec![h2_id],
+        },
+        dual_slot_sender: Some(dual_slot_sender),
+    };
+
+    let mut schedule_entries: Vec<(Pubkey, usize)> = Vec::new();
+    for i in 0..24 {
+        let leader = if i % 2 == 0 { h1_id } else { h2_id };
+        schedule_entries.push((leader, 4));
+    }
+    schedule_entries.push((attacker_id, 4));
+    let already_assigned: usize = 25 * 4;
+    let remaining = (DEFAULT_SLOTS_PER_EPOCH as usize).saturating_sub(already_assigned);
+    let rot = [h1_id, h2_id, attacker_id];
+    let mut iter_i = 0usize;
+    let mut filled = 0usize;
+    while filled < remaining {
+        let take = (remaining - filled).min(4);
+        schedule_entries.push((rot[iter_i % rot.len()], take));
+        filled += take;
+        iter_i += 1;
+    }
+    let leader_schedule = Arc::new(create_custom_leader_schedule(schedule_entries.into_iter()));
+
+    let mut attacker_config = ValidatorConfig::default_for_test();
+    attacker_config.broadcast_stage_type = BroadcastStageType::BroadcastDualSlot(dual_slot_config);
+    attacker_config.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let mut h1_cfg = ValidatorConfig::default_for_test();
+    h1_cfg.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let mut h2_cfg = ValidatorConfig::default_for_test();
+    h2_cfg.fixed_leader_schedule = Some(FixedSchedule {
+        leader_schedule: leader_schedule.clone(),
+    });
+    let validator_configs = vec![attacker_config, h1_cfg, h2_cfg];
+
+    let cluster = LocalCluster::new(
+        &mut ClusterConfig {
+            mint_lamports: DEFAULT_MINT_LAMPORTS + node_stakes.iter().sum::<u64>(),
+            validator_configs,
+            node_stakes,
+            validator_keys: Some(validator_keypairs),
+            skip_warmup_slots: true,
+            ..ClusterConfig::default()
+        },
+        SocketAddrSpace::Unspecified,
+    );
+    sleep(Duration::from_secs(30));
+
+    info!("=== Phase 1 ===");
+    solana_core::replay_stage::set_fork_attacker(attacker_id);
+    std::env::set_var("SOLANA_FORK_TARGET_SLOT", "96");
+    std::env::set_var("SOLANA_FORKING_STRATEGY", "abstain");
+    std::env::set_var("SOLANA_FORK_ABSTAIN_LOCK_FORK", "99");
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::set_var("SOLANA_FORK_FAST_POH", "1");
+
+    let attacker_ledger = cluster.ledger_path(&attacker_id);
+    let h1_ledger = cluster.ledger_path(&h1_id);
+    let h2_ledger = cluster.ledger_path(&h2_id);
+    sleep(Duration::from_secs(45));
+
+    info!("=== Phase 2: grow chain C ===");
+    std::env::set_var("SOLANA_FORK_PHASE2_MIN_SLOT", "100");
+    std::env::set_var("SOLANA_FORK_PHASE2_PARENT_SLOT", "99");
+    sleep(Duration::from_secs(45));
+
+    // Snapshot chain C tip before switching strategy.
+    let attacker_blockstore = open_blockstore(&attacker_ledger);
+    let lookup_leader = |slot: Slot| -> Pubkey {
+        let window = (slot / 4) as usize;
+        if window < 24 {
+            if window % 2 == 0 { h1_id } else { h2_id }
+        } else if window == 24 {
+            attacker_id
+        } else {
+            let rot = [h1_id, h2_id, attacker_id];
+            rot[(window - 25) % rot.len()]
+        }
+    };
+    let mut subtree99: HashSet<Slot> = HashSet::new();
+    subtree99.insert(99);
+    let mut chain_c_slots: Vec<Slot> = Vec::new();
+    for slot in 100..600 {
+        if let Ok(Some(meta)) = attacker_blockstore.meta(slot) {
+            if let Some(p) = meta.parent_slot {
+                if subtree99.contains(&p) {
+                    subtree99.insert(slot);
+                    if lookup_leader(slot) == attacker_id {
+                        chain_c_slots.push(slot);
+                    }
+                }
+            }
+        }
+    }
+    let chain_c_tip = *chain_c_slots.iter().max().unwrap_or(&99);
+    info!("Phase 2 done. chain C single-line tip = {} ({} attacker blocks)",
+        chain_c_tip, chain_c_slots.len());
+    info!("chain C slots (first 30): {:?}", &chain_c_slots[..chain_c_slots.len().min(30)]);
+
+    // -------------------------------------------------------------------------
+    // Phase 3: turn OFF the buggy phase 2 parent override BEFORE flipping to
+    // vote_chain_c. With override off, attacker's PoH naturally extends from
+    // its current reset_bank (chain C tip) without forcing any parent. This
+    // is the key contrast with test_chain_hijack_phase2_with_attacker_vote.
+    // -------------------------------------------------------------------------
+    info!("=== Phase 3: disable phase 2 parent override, then attacker votes on chain C ===");
+    std::env::remove_var("SOLANA_FORK_PHASE2_MIN_SLOT");
+    std::env::remove_var("SOLANA_FORK_PHASE2_PARENT_SLOT");
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::set_var("SOLANA_FORK_CHAIN_C_ROOT", "99");
+    std::env::set_var("SOLANA_FORKING_STRATEGY", "vote_chain_c");
+
+    let phase2_h1_root = root_in_tower(&h1_ledger, &h1_id).unwrap_or(0);
+    let phase2_h2_root = root_in_tower(&h2_ledger, &h2_id).unwrap_or(0);
+    info!("Pre-vote roots: H1={}, H2={}", phase2_h1_root, phase2_h2_root);
+
+    let post_vote_wait = Duration::from_secs(75);
+    info!("Waiting {}s for fork choice flip...", post_vote_wait.as_secs());
+    sleep(post_vote_wait);
+
+    // ----- Diagnose the post-vote chain C structure ------------------------
+    let attacker_blockstore = open_blockstore(&attacker_ledger);
+    let mut subtree99_post: HashSet<Slot> = HashSet::new();
+    subtree99_post.insert(99);
+    let mut children_of_195: Vec<Slot> = Vec::new();
+    let pin_slot = chain_c_tip;
+    for slot in 100..900 {
+        if let Ok(Some(meta)) = attacker_blockstore.meta(slot) {
+            if let Some(p) = meta.parent_slot {
+                if subtree99_post.contains(&p) {
+                    subtree99_post.insert(slot);
+                    if p == pin_slot {
+                        children_of_195.push(slot);
+                    }
+                }
+            }
+        }
+    }
+    info!(
+        "Post-vote chain C structure: subtree(99) size={}, children of pin slot {}: {:?}",
+        subtree99_post.len(), pin_slot, children_of_195
+    );
+
+    let post_h1_root = root_in_tower(&h1_ledger, &h1_id).unwrap_or(0);
+    let post_h2_root = root_in_tower(&h2_ledger, &h2_id).unwrap_or(0);
+    let post_h1_tip = latest_vote_in_tower(&h1_ledger, &h1_id).unwrap_or(0);
+    let post_h2_tip = latest_vote_in_tower(&h2_ledger, &h2_id).unwrap_or(0);
+    info!(
+        "Post-vote: H1 root={}(Δ={}) tip={}; H2 root={}(Δ={}) tip={}",
+        post_h1_root, post_h1_root.saturating_sub(phase2_h1_root), post_h1_tip,
+        post_h2_root, post_h2_root.saturating_sub(phase2_h2_root), post_h2_tip
+    );
+
+    assert!(
+        post_h1_root > phase2_h1_root,
+        "H1 root did not advance ({}→{}) — switch failed even with clean chain C",
+        phase2_h1_root, post_h1_root
+    );
+
+    // Cleanup
+    solana_core::replay_stage::clear_fork_attacker();
+    solana_core::replay_stage::reset_phase2_state();
+    std::env::remove_var("SOLANA_FORKING_STRATEGY");
+    std::env::remove_var("SOLANA_FORK_TARGET_SLOT");
+    std::env::remove_var("SOLANA_FORK_ABSTAIN_LOCK_FORK");
+    std::env::remove_var("SOLANA_FORK_CHAIN_C_ROOT");
+    std::env::remove_var("SOLANA_FORK_FAST_POH");
+
+    let _ = h2_ledger;
+    let _ = post_h2_root;
 }
 
 // =============================================================================

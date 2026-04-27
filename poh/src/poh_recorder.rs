@@ -286,6 +286,37 @@ impl PohRecorder {
 
     // synchronize PoH with a bank
     pub fn reset(&mut self, reset_bank: Arc<Bank>, next_leader_slot: Option<(Slot, Slot)>) {
+        // 🔧 Fork-attack fix: when SOLANA_FORK_FAST_POH=1, the attacker can
+        // call reset() while a working_bank for the LAST slot of its leader
+        // window is still active but hasn't reached max_tick_height (the
+        // bank would freeze on the last register_tick). Without this drain,
+        // the bank stays unfrozen forever and Phase 2's parent-override
+        // (which scans frozen_banks) can't find the real chain C tip,
+        // causing chain C to fragment into singleton siblings.
+        //
+        // Drain remaining ticks so register_tick fires through max_tick →
+        // bank.freeze() runs → chain C tip becomes visible to override.
+        let fast_poh = std::env::var("SOLANA_FORK_FAST_POH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if fast_poh {
+            if let Some(wb) = self.working_bank.as_ref() {
+                let max_tick = wb.max_tick_height;
+                let drained_slot = wb.bank.slot();
+                if self.tick_height < max_tick {
+                    info!(
+                        "🔧 Fork-attack drain: ticking working_bank slot {} from \
+                         tick {} to max_tick {} before reset",
+                        drained_slot, self.tick_height, max_tick
+                    );
+                    let mut guard: u32 = 0;
+                    while self.tick_height < max_tick && guard < 4096 {
+                        self.tick();
+                        guard += 1;
+                    }
+                }
+            }
+        }
         self.clear_bank();
         self.reset_poh(reset_bank, true);
 
