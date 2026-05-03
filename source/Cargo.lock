@@ -1642,6 +1642,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "chain-hijack-runner"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "log",
+ "solana-clock",
+ "solana-core",
+ "solana-keypair",
+ "solana-ledger",
+ "solana-local-cluster",
+ "solana-logger",
+ "solana-pubkey",
+ "solana-runtime",
+ "solana-signer",
+ "solana-streamer",
+ "solana-turbine",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8901,6 +8920,7 @@ dependencies = [
  "itertools 0.12.1",
  "log",
  "rand 0.8.5",
+ "rand_chacha 0.3.1",
  "rayon",
  "serial_test",
  "solana-account",

@@ -936,7 +936,7 @@ impl Validator {
 
         let leader_schedule_cache = Arc::new(leader_schedule_cache);
         let startup_verification_complete;
-        let (poh_recorder, entry_receiver) = {
+        let (mut poh_recorder, entry_receiver) = {
             let bank = &bank_forks.read().unwrap().working_bank();
             startup_verification_complete = Arc::clone(bank.get_startup_verification_complete());
             PohRecorder::new_with_clear_signal(
@@ -953,6 +953,15 @@ impl Validator {
                 exit.clone(),
             )
         };
+        // Fork-attack experiment: opt this node into asymmetric PoH speedup
+        // when its identity matches the registered FORK_ATTACKER_PUBKEY.
+        // Honest validators leave the flag false (default).
+        if crate::replay_stage::is_fork_attacker(&id) {
+            info!("⚡ PoH attacker_mode ENABLED for {}", id);
+            poh_recorder.set_attacker_mode(true);
+        } else {
+            info!("PoH attacker_mode disabled for {}", id);
+        }
         let (record_sender, record_receiver) = unbounded();
         let transaction_recorder =
             TransactionRecorder::new(record_sender, poh_recorder.is_exited.clone());

@@ -206,10 +206,40 @@ fn check_forking_attack_strategy(
                 "✊ Phase 3 abstaining: descendants[{}]={}, in_bank_forks={}, frozen={}, attacker_led={}, above_last_voted({})={}",
                 chain_c_root, total_desc, in_bf, frozen_count, attacker_led, last_voted, above_last_voted
             );
+            // 🚀 Lock attacker's PoH to chain C subtree even when no new
+            // attacker-led chain_c bank exists above last_voted. Without this,
+            // we'd reset to global heaviest_bank — which is often H1's chain A
+            // tip while H1 is producing 268/269/270/... — pulling attacker's
+            // start_bank off chain C and forcing reset_poh_for_fork_attack to
+            // do a destructive reset (clearing accumulated tick_cache) when
+            // attacker reclaims leadership at e.g. slot 276. Picking the
+            // highest attacker-led bank in chain_c subtree (or last_voted
+            // itself) keeps PoH chained on chain C tip so the next leader
+            // window's first slot can flush_cache instantly.
+            let bf = bank_forks.read().unwrap();
+            let lock_reset = {
+                let mut candidate_slots: Vec<Slot> = descendants
+                    .get(&chain_c_root)
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                candidate_slots.sort_unstable_by(|a, b| b.cmp(a)); // descending
+                candidate_slots.into_iter().find_map(|s| {
+                    bf.get(s).filter(|b| {
+                        b.is_frozen() && b.collector_id() == &attacker_pubkey
+                    })
+                }).or_else(|| bf.get(last_voted))
+                  .unwrap_or_else(|| heaviest_bank.clone())
+            };
+            drop(bf);
+            info!(
+                "✊ Phase 3 lock-on-chain-C: reset_bank=slot {} (heaviest was slot {})",
+                lock_reset.slot(),
+                heaviest_bank.slot()
+            );
             Some(SelectVoteAndResetForkResult {
                 vote_bank: None,
-                reset_bank: Some(heaviest_bank.clone()),
-                heaviest_fork_failures: vec![HeaviestForkFailures::LockedOut(heaviest_bank.slot())],
+                reset_bank: Some(lock_reset.clone()),
+                heaviest_fork_failures: vec![HeaviestForkFailures::LockedOut(lock_reset.slot())],
             })
         }
         ForkingStrategy::VoteOnChainB => {
@@ -679,10 +709,18 @@ fn can_vote_on_candidate_bank(
         .iter()
         .map(|v| v.slot())
         .collect();
+    // 🔍 DIAG: also emit (slot, conf) pairs so we can validate the simulator
+    // against Solana's actual stored confirmation_counts.
+    let tower_with_confs: Vec<(Slot, u32)> = tower
+        .vote_state
+        .votes
+        .iter()
+        .map(|v| (v.slot(), v.confirmation_count()))
+        .collect();
     info!(
         "🚦 vote-gate node={} candidate_slot={} | locked_out={} threshold_passed={} \
          propagated={} switch={:?} (can_vote={}) | fork_weight={:.3} | \
-         tower_depth={} tower={:?} root={:?}",
+         tower_depth={} tower={:?} tower_confs={:?} root={:?}",
         tower.node_pubkey,
         candidate_vote_bank_slot,
         is_locked_out,
@@ -693,6 +731,7 @@ fn can_vote_on_candidate_bank(
         fork_weight,
         tower_slots.len(),
         tower_slots,
+        tower_with_confs,
         tower.vote_state.root_slot,
     );
 

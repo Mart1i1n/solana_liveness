@@ -110,6 +110,18 @@ impl PohService {
         let tick_producer = Builder::new()
             .name("solPohTickProd".to_string())
             .spawn(move || {
+                // Asymmetric PoH speedup for fork-attack experiments.
+                // Read once at startup; only the attacker's PohService
+                // honors SOLANA_FORK_POH_SPEEDUP (gated by is_attacker_node).
+                let attacker_speedup: u64 = if poh_recorder.read().unwrap().is_attacker_node() {
+                    std::env::var("SOLANA_FORK_POH_SPEEDUP")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1)
+                        .max(1)
+                } else {
+                    1
+                };
                 if poh_config.hashes_per_tick.is_none() {
                     if poh_config.target_tick_count.is_none() {
                         Self::low_power_tick_producer(
@@ -133,16 +145,24 @@ impl PohService {
                     if let Some(cores) = core_affinity::get_core_ids() {
                         core_affinity::set_for_current(cores[pinned_cpu_core]);
                     }
+                    let base_ns_per_tick = Self::target_ns_per_tick(
+                        ticks_per_slot,
+                        poh_config.target_tick_duration.as_nanos() as u64,
+                    );
+                    let scaled_ns_per_tick = base_ns_per_tick / attacker_speedup;
+                    if attacker_speedup > 1 {
+                        info!(
+                            "⚡ PohService: applying attacker SPEEDUP={} ({} → {} ns/tick)",
+                            attacker_speedup, base_ns_per_tick, scaled_ns_per_tick
+                        );
+                    }
                     Self::tick_producer(
                         poh_recorder,
                         &poh_exit,
                         ticks_per_slot,
                         hashes_per_batch,
                         record_receiver,
-                        Self::target_ns_per_tick(
-                            ticks_per_slot,
-                            poh_config.target_tick_duration.as_nanos() as u64,
-                        ),
+                        scaled_ns_per_tick,
                     );
                 }
                 poh_exit.store(true, Ordering::Relaxed);
@@ -169,11 +189,28 @@ impl PohService {
         poh_exit: &AtomicBool,
         record_receiver: Receiver<Record>,
     ) {
+        // Asymmetric speedup: attacker node honors SOLANA_FORK_POH_SPEEDUP.
+        // Read once at startup; honest nodes leave speedup=1.
+        let attacker_speedup: u32 = if poh_recorder.read().unwrap().is_attacker_node() {
+            std::env::var("SOLANA_FORK_POH_SPEEDUP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1u32)
+                .max(1)
+        } else {
+            1
+        };
+        let target_tick_duration = poh_config.target_tick_duration / attacker_speedup;
+        if attacker_speedup > 1 {
+            info!(
+                "⚡ PohService(low_power): attacker SPEEDUP={}x ({:?} → {:?})",
+                attacker_speedup, poh_config.target_tick_duration, target_tick_duration
+            );
+        }
         let mut last_tick = Instant::now();
         while !poh_exit.load(Ordering::Relaxed) {
-            let remaining_tick_time = poh_config
-                .target_tick_duration
-                .saturating_sub(last_tick.elapsed());
+            let remaining_tick_time =
+                target_tick_duration.saturating_sub(last_tick.elapsed());
             Self::read_record_receiver_and_process(
                 &poh_recorder,
                 &record_receiver,

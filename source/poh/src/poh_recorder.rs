@@ -194,6 +194,13 @@ pub struct PohRecorder {
 
     // Allocation to hold PohEntrys recorded into PoHStream.
     entries: Vec<PohEntry>,
+
+    // Fork-attack experiment: when set to true, this PohRecorder applies the
+    // SOLANA_FORK_POH_SPEEDUP env var (integer, default 1). speedup=N divides
+    // the inter-tick wait by N, so PoH advances N times faster in wall-clock.
+    // validator.rs sets this via set_attacker_mode(true) when the local node
+    // pubkey matches FORK_ATTACKER_PUBKEY. Honest nodes leave it false.
+    is_attacker_node: bool,
 }
 
 impl PohRecorder {
@@ -279,9 +286,25 @@ impl PohRecorder {
                 last_reported_slot_for_pending_fork: Arc::default(),
                 is_exited,
                 entries: Vec::with_capacity(64),
+                is_attacker_node: false,
             },
             working_bank_receiver,
         )
+    }
+
+    /// Mark this PohRecorder as belonging to the fork-attack adversary node.
+    /// Enables the `SOLANA_FORK_POH_SPEEDUP` env-var-based wall-clock
+    /// acceleration in `tick()`. Called by `validator.rs` when local node id
+    /// matches `FORK_ATTACKER_PUBKEY`. No-op for honest validators.
+    pub fn set_attacker_mode(&mut self, is_attacker: bool) {
+        self.is_attacker_node = is_attacker;
+    }
+
+    /// Whether this PohRecorder is for the fork-attack adversary node.
+    /// Read once by PohService at startup to apply SOLANA_FORK_POH_SPEEDUP
+    /// to the inner hash/tick loop.
+    pub fn is_attacker_node(&self) -> bool {
+        self.is_attacker_node
     }
 
     // synchronize PoH with a bank
@@ -325,6 +348,15 @@ impl PohRecorder {
         self.grace_ticks = grace_ticks;
         self.leader_first_tick_height = leader_first_tick_height;
         self.leader_last_tick_height = leader_last_tick_height;
+        info!(
+            "🔍 DIAG reset() done: tick_height={} start_tick_height={} leader_first={:?} leader_last={:?} next_leader_slot={:?} tick_cache_len={}",
+            self.tick_height,
+            self.start_tick_height,
+            self.leader_first_tick_height,
+            self.leader_last_tick_height,
+            next_leader_slot,
+            self.tick_cache.len(),
+        );
     }
 
     // Returns the index of `transactions.first()` in the slot, if being tracked by WorkingBank
@@ -412,11 +444,26 @@ impl PohRecorder {
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn tick(&mut self) {
+        // Asymmetric PoH speedup: when this PohRecorder belongs to the
+        // fork-attack adversary, honor SOLANA_FORK_POH_SPEEDUP by using a
+        // scaled `ns_per_tick` for target-time computation. This compounds
+        // correctly across ticks (vs naively halving the remaining wait,
+        // which only saves time on the first tick).
+        let attacker_speedup: u64 = if self.is_attacker_node {
+            std::env::var("SOLANA_FORK_POH_SPEEDUP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1)
+                .max(1)
+        } else {
+            1
+        };
+        let effective_ns_per_tick = self.target_ns_per_tick / attacker_speedup;
         let ((poh_entry, target_time), tick_lock_contention_us) = measure_us!({
             let mut poh_l = self.poh.lock().unwrap();
             let poh_entry = poh_l.tick();
             let target_time = if poh_entry.is_some() {
-                Some(poh_l.target_poh_time(self.target_ns_per_tick))
+                Some(poh_l.target_poh_time(effective_ns_per_tick))
             } else {
                 None
             };
@@ -429,6 +476,13 @@ impl PohRecorder {
             trace!("tick_height {}", self.tick_height);
 
             if self.leader_first_tick_height.is_none() {
+                if self.tick_height % 64 == 0 {
+                    info!(
+                        "🔍 DIAG tick(): NO leader window set, dropping tick at height {} (cache size {})",
+                        self.tick_height,
+                        self.tick_cache.len()
+                    );
+                }
                 return;
             }
 
@@ -440,6 +494,15 @@ impl PohRecorder {
                 },
                 self.tick_height,
             ));
+            if self.tick_height % 64 == 0 {
+                info!(
+                    "🔍 DIAG tick(): cached tick_height={} tick_cache_len={} working_bank={:?} leader_first={:?}",
+                    self.tick_height,
+                    self.tick_cache.len(),
+                    self.working_bank.as_ref().map(|w| w.bank.slot()),
+                    self.leader_first_tick_height,
+                );
+            }
 
             let (_flush_res, flush_cache_and_tick_us) = measure_us!(self.flush_cache(true));
             self.metrics.flush_cache_tick_us += flush_cache_and_tick_us;
@@ -458,11 +521,13 @@ impl PohRecorder {
                 let fast_poh = std::env::var("SOLANA_FORK_FAST_POH")
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
-                if !fast_poh {
-                    // sleep is not accurate enough to get a predictable time.
-                    // Kernel can not schedule the thread for a while.
+                // SPEEDUP is already baked into target_time (above) via
+                // effective_ns_per_tick. So normal spin until target_time
+                // gives the correct asymmetric pace. FAST_POH still wins
+                // (no spin) for honest nodes that don't use SPEEDUP, and
+                // for attacker when SPEEDUP=1 (default) plus FAST_POH=1.
+                if !fast_poh || attacker_speedup > 1 {
                     while Instant::now() < target_time {
-                        // TODO: a caller could possibly desire to reset or record while we're spinning here
                         std::hint::spin_loop();
                     }
                 }
@@ -481,6 +546,15 @@ impl PohRecorder {
             start: Arc::new(Instant::now()),
             transaction_index: track_transaction_indexes.then_some(0),
         };
+        info!(
+            "🔍 DIAG set_bank: slot={} min_tick={} max_tick={} ticks_needed={} current_poh_tick_height={} tick_cache_len={}",
+            working_bank.bank.slot(),
+            working_bank.min_tick_height,
+            working_bank.max_tick_height,
+            working_bank.max_tick_height - working_bank.min_tick_height,
+            self.tick_height,
+            self.tick_cache.len(),
+        );
         trace!("new working bank");
         assert_eq!(working_bank.bank.ticks_per_slot(), self.ticks_per_slot());
         if let Some(hashes_per_tick) = *working_bank.bank.hashes_per_tick() {
@@ -568,6 +642,31 @@ impl PohRecorder {
     /// PoH reset method specifically for fork attacks
     /// Resets PoH state to match attack target parent Bank, ensuring Entry hash chain consistency
     pub fn reset_poh_for_fork_attack(&mut self, attack_parent_bank: Arc<Bank>) {
+        info!(
+            "🔍 DIAG reset_poh_for_fork_attack ENTRY: current start_bank slot={} hash={} tick_height={} tick_cache_len={} target parent slot={} hash={}",
+            self.start_bank.slot(),
+            self.start_bank.hash(),
+            self.tick_height,
+            self.tick_cache.len(),
+            attack_parent_bank.slot(),
+            attack_parent_bank.hash(),
+        );
+        // 🚀 Fork-attack speedup: if the PoH is already chained on top of this
+        // exact parent (slot + hash match), the abstain period has been ticking
+        // forward and tick_cache holds entries we'd otherwise have to recompute
+        // inside the leader window. Skip the destructive reset and preserve the
+        // cache so set_bank() can flush it instantly.
+        if self.start_bank.slot() == attack_parent_bank.slot()
+            && self.start_bank.hash() == attack_parent_bank.hash()
+        {
+            info!(
+                "🎯 Fork attack PoH reset SKIPPED (already on parent slot {}): preserving {} cached ticks, tick_height={}",
+                attack_parent_bank.slot(),
+                self.tick_cache.len(),
+                self.tick_height,
+            );
+            return;
+        }
         let blockhash = attack_parent_bank.last_blockhash();
         let old_poh_hash = {
             let mut poh = self.poh.lock().unwrap();
